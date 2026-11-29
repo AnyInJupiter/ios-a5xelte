@@ -1,0 +1,275 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 6475f6d..4cf8f68 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2863,6 +2863,48 @@ hp_boot_mhz(void)
+ 	return p ? 26 * m / (p << s) : 0;
+ }
+ 
++/*
++ * (0935) The heat steps' rates: the raised one as hg_cpu_up chose it (herocpu_mhz), and 1976 MHz at 912.5 mV for "warm"
++ * (ECT, hg_cpu_up's table). hc_go: 0 the raised rate, 1 the warm one, 2 the bootloader's. A step down between two raised
++ * rates goes through the bootloader's numbers first, as hc_go_high only ever raises the voltage. (Ported from the
++ * author's iOS 18 patch 9197.)
++ */
++struct hc_rate {
++	uint32_t mhz, m;
++	uint8_t volt, promise;
++};
++static struct hc_rate hc_full, hc_warm = { 1976, 228, 0x62, 5 };
++static vm_offset_t hp_pmu;              /* mapped by the power thread at boot: nothing is mapped this late */
++
++static bool
++hc_go(int want, int *have)
++{
++	if (want == *have) {
++		return true;
++	}
++	if (want == 2) {
++		bool ok = hc_go_low();
++		*have = hc.high ? *have : 2;
++		return ok;
++	}
++	const struct hc_rate *r = want == 1 && hc_full.mhz > hc_warm.mhz ? &hc_warm : &hc_full;
++	if (hc.high && !hc_go_low()) {
++		return false;
++	}
++	*have = 2;
++	hc.mhz = r->mhz;
++	hc.m = r->m;
++	hc.volt = r->volt;
++	hc.promise = r->promise;
++	if (!hc_go_high()) {
++		return false;
++	}
++	*have = want;
++	return true;
++}
++
++void herolte_power_down(int restart);
++
+ static void
+ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -2870,21 +2912,32 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	extern struct processor *thread_bind(struct processor *processor);
+ 	/*
+ 	 * (0331) The heat is the SoC's: the battery's TEMP stayed at 28.0 C for a whole session (boot-0330: written by the
+-	 * host on Android, not measured). The TMUs read fine (boot-0330) and are calibrated by their own fuses, two points
+-	 * as Samsung's exynos8890 data (25 and 85 C): TRIMINFO bits 7:0 the code at 25 C, 15:8 the code at 85 C; their
+-	 * CURRENT_TEMP, bits 7:0, gave 44-49 C with the UI running. herohot=N, 80 C by default, back under N - 10.
+-	 * herotmu=0: no TMU read at all (and no heat limit).
++	 * host on Android, not measured). The four TMUs are calibrated by their own fuses, two points (25 and 85 C).
++	 * (0935, from the author's iOS 18 patch 9197) The fuses and the reading are the Exynos7 layout (Linux exynos_tmu.c:
++	 * EXYNOS7_TMU_TEMP_MASK 0x1ff, the 85 C code at bit 9): TRIMINFO bits 8:0 the code at 25 C, from bit 9 the code at
++	 * 85 C, CURRENT_TEMP bits 8:0; about one code per degree. 0331 took bits 7:0 and 15:8: a slope 2.9 times too flat,
++	 * so its readings were far too low (a "57 C" was ~117 C) and its 80 C limit never came. Now in steps, by the
++	 * hottest of the four, each left again 8 C under its mark:
++	 *   herowarm=70     Mongoose to 1976 MHz (912.5 mV) when it runs faster
++	 *   herohot=80      Mongoose to the bootloader's rate and voltage (728 MHz)
++	 *   heroveryhot=90  the Mongoose cores out of the scheduler as well: only the A53s run
++	 *   herocrit=105    power off (herolte_power_down), after three readings in a row
++	 * herotmu=0: no TMU read at all, and none of it.
+ 	 */
+-	uint32_t hot = 80, tmu_on = 1;
++	uint32_t warm = 70, hot = 80, veryhot = 90, crit = 105, tmu_on = 1;
++	PE_parse_boot_argn("herowarm", &warm, sizeof(warm));
+ 	PE_parse_boot_argn("herohot", &hot, sizeof(hot));
++	PE_parse_boot_argn("heroveryhot", &veryhot, sizeof(veryhot));
++	PE_parse_boot_argn("herocrit", &crit, sizeof(crit));
+ 	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
+-	uint32_t cool = hot > 10 ? hot - 10 : 0;
++	const int marks[3] = { (int)warm, (int)hot, (int)veryhot };
+ 	for (unsigned i = 0; i < 300 && !hc.saved; i++) {
+ 		hg_msleep(1000);
+ 	}
+-	if (!hc.saved) {
+-		printf("HEROLTE POWER: the Mongoose cluster's boot state was not saved: left as it is\n");
+-		return;
++	/* without the saved boot state no rate is changed, but the heat is still watched (parking, power off) */
++	bool rates = hc.saved;
++	if (!rates) {
++		printf("HEROLTE POWER: the Mongoose cluster's boot state was not saved: its rate is left as it is\n");
+ 	}
+ 	/* (the rate is changed from an A53, as at boot) */
+ 	thread_bind(cpu_to_processor(0));
+@@ -2896,8 +2949,8 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		tmu[i] = ml_io_map(hp_tmu_pa[i], 0x1000);
+ 		if (tmu[i]) {
+ 			uint32_t trim = hg_rd(tmu[i], 0x0);
+-			e25[i] = (int)(trim & 0xff);
+-			e85[i] = (int)((trim >> 8) & 0xff);
++			e25[i] = (int)(trim & 0x1ff);
++			e85[i] = (int)((trim >> 9) & 0xff);
+ 			if (e25[i] > 0 && e85[i] > e25[i] + 20) {
+ 				sensors |= 1u << i;
+ 			}
+@@ -2905,7 +2958,25 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			    sensors & (1u << i) ? "" : " (not used)");
+ 		}
+ 	}
+-	printf("HEROLTE POWER: Mongoose to %u MHz with the screen off or the SoC at %u C (back under %u C)\n", hp_boot_mhz(), hot, cool);
++	if (rates) {
++		hc_full.mhz = hc.mhz;
++		hc_full.m = hc.m;
++		hc_full.volt = hc.volt;
++		hc_full.promise = hc.promise;
++	}
++	printf("HEROLTE POWER: heat steps: %u MHz at %u C, %u MHz at %u C, A53s only at %u C, power off at %u C; screen off %u MHz\n",
++	    hc_full.mhz > hc_warm.mhz ? hc_warm.mhz : hc_full.mhz, warm, hp_boot_mhz(), hot, veryhot, crit, hp_boot_mhz());
++	hp_pmu = ml_io_map(0x105c0000u, 0x4000);  /* (0935) for herolte_power_down() */
++	/*
++	 * (0935, the author's 9192) With the screen off the Mongoose cores are also taken out of the scheduler's recommended
++	 * set, as Apple's perf controller does: the A53s run what keeps running, the big cores idle. iOS has no real sleep
++	 * here and its daemons go on with the screen off. Boot-arg herosleep=0: the rate alone, as before (heroveryhot parks
++	 * them all the same).
++	 */
++	extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
++	uint32_t park = 1;
++	PE_parse_boot_argn("herosleep", &park, sizeof(park));
++	bool parked = false;
+ 	/*
+ 	 * Note FE 0469: herogov=1, a load governor. The big cores stayed at herocpu_mhz (high voltage) the whole time the
+ 	 * screen was on (heat; 2600 vs 2288 MHz made no difference to the UI, boot 19). Every 200 ms the four Mongoose
+@@ -2928,7 +2999,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ 	/* (0932) read only: the PMU's G3D status and G3D_PLL (CMU_TOP), for the minute line; no Mali register is read here */
+ 	vm_offset_t pw_pmu = ml_io_map(HG_PMU_PA, 0x8000), pw_top = ml_io_map(0x10570000u, 0x1000);
+-	bool hot_now = false;
++	int level = 0, rate = hc.high ? 0 : 2, crit_n = 0;
+ 	uint64_t last_log = 0;
+ 	int top = -1000, seen_max = -1000;
+ 	for (;;) {
+@@ -2944,9 +3015,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			if (!(sensors & (1u << i))) {
+ 				continue;
+ 			}
+-			int code = (int)(hg_rd(tmu[i], 0x40) & 0xff);
++			int code = (int)(hg_rd(tmu[i], 0x40) & 0x1ff);
+ 			int t = (code - e25[i]) * 60 / (e85[i] - e25[i]) + 25;
+-			if (t > 0 && t < 130) {
++			if (t > 0 && t < 160) {
+ 				c[i] = t;
+ 				top = t > top ? t : top;
+ 			}
+@@ -2954,10 +3025,17 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		seen_max = top > seen_max ? top : seen_max;
+ 		herolte_soc_top_c = top;
+ 		if (top > -1000) {
+-			if (top >= (int)hot) {
+-				hot_now = true;
+-			} else if (top < (int)cool) {
+-				hot_now = false;
++			crit_n = top >= (int)crit ? crit_n + 1 : 0;
++			if (crit_n >= 3) {
++				printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d), at or over %u C: power off\n",
++				    top, c[0], c[1], c[2], c[3], crit);
++				herolte_power_down(0);
++			}
++			while (level < 3 && top >= marks[level]) {
++				level++;
++			}
++			while (level > 0 && top < marks[level - 1] - 8) {
++				level--;
+ 			}
+ 		}
+ 		bool idle_low = false;
+@@ -3001,24 +3079,30 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 				idle_low = !hc.high;         /* no ticks: keep the state */
+ 			}
+ 		}
+-		bool want_low = screen_off || hot_now || idle_low;
+-		if (!hc.broken && want_low == hc.high) {
+-			bool ok = want_low ? hc_go_low() : hc_go_high();
++		int want = screen_off || level >= 2 || idle_low ? 2 : level;
++		if (rates && !hc.broken && want != rate) {
++			bool ok = hc_go(want, &rate);
+ 			gov_switches++;
+-			if (!gov || screen_off || hot_now || gov_switches <= 10) {
+-				printf("HEROLTE POWER: Mongoose %s %u MHz (screen %s%s%s, SoC %d C)\n", ok ? "to" : "NOT to",
+-				    want_low ? hp_boot_mhz() : hc.mhz, screen_off ? "off" : "on", hot_now ? ", hot" : "",
+-				    idle_low ? ", idle" : "", top);
++			if (!gov || screen_off || level > 0 || gov_switches <= 10) {
++				printf("HEROLTE POWER: Mongoose %s %u MHz (screen %s, heat step %d%s, SoC %d C)\n", ok ? "to" : "NOT to",
++				    rate == 2 ? hp_boot_mhz() : hc.mhz, screen_off ? "off" : "on", level, idle_low ? ", idle" : "", top);
+ 			}
+ 		}
++		bool want_park = (park && screen_off) || level >= 3;
++		if (want_park != parked) {
++			parked = want_park;
++			sched_perfcontrol_update_recommended_cores(parked ? 0x0fu : 0xffu);
++			printf("HEROLTE POWER: %s (SoC %d C)\n", !parked ? "all eight cores" : screen_off ?
++			    "screen off: only the A53s run (Mongoose cores idle)" : "very hot: only the A53s run", top);
++		}
+ 		uint64_t since = 0;
+ 		absolutetime_to_nanoseconds(now - last_log, &since);
+ 		if (last_log == 0 || since > 60ull * NSEC_PER_SEC) {
+ 			last_log = now;
+ 			int b = herolte_fg_temp_dc;
+ 			printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d; most %d), battery reg %d.%u C, Mongoose %s, screen %s, "
+-			    "switches %u\n", top, c[0], c[1], c[2], c[3], seen_max, b / 10, (unsigned)(b < 0 ? -b : b) % 10,
+-			    hc.high ? "up" : "down", off ? "off" : "on", gov_switches);
++			    "switches %u, heat step %d\n", top, c[0], c[1], c[2], c[3], seen_max, b / 10, (unsigned)(b < 0 ? -b : b) % 10,
++			    hc.high ? "up" : "down", off ? "off" : "on", gov_switches, level);
+ 			if (gov) {
+ 				printf("HEROLTE POWER: governor: low %u ms of the last minute; big cluster busy min %u mean %u max %u%%, %u ticks a "
+ 				    "sample\n", gov_low_ms, gov_n ? gov_min : 0, gov_n ? gov_sum / gov_n : 0, gov_max, gov_n ? gov_ticks / gov_n : 0);
+@@ -4601,4 +4685,35 @@ herolte_gpu_probe(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++/*
++ * (0935, the author's 9195) Power off and restart. Neither had a platform path on the S7: PEHaltRestart() came back and
++ * halt_all_cpus() spun in while (1) with the screen dark, one core flat out, until the battery ran out or someone held
++ * the buttons. Off is Samsung's exynos-reboot.c: PS_HOLD_CONTROL (PMU +0x330c) bit 8 low and the PMIC drops the rails.
++ * With a charger in, the PMIC keeps them: after 2 s the core waits in WFI instead. Restart is the SWRESET herotwrp
++ * uses, without a reboot mode.
++ */
++void
++herolte_power_down(int restart)
++{
++	vm_offset_t pmu = hp_pmu;
++
++	printf("HEROLTE POWER: %s\n", restart ? "restart (SWRESET)" : "power off (PS_HOLD low)");
++	if (pmu) {
++		__asm__ volatile ("dsb sy" ::: "memory");
++		if (restart) {
++			hg_wr(pmu, 0x80c, 0);                   /* INFORM3: no reboot mode, a normal boot */
++			__asm__ volatile ("dsb sy" ::: "memory");
++			hg_wr(pmu, 0x400, 1);                   /* SWRESET */
++		} else {
++			hg_wr(pmu, 0x330c, hg_rd(pmu, 0x330c) & ~(1u << 8));
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	uint64_t until = mach_absolute_time() + 2ull * 26000000ull;
++	while (mach_absolute_time() < until) {
++	}
++	for (;;) {
++		__builtin_arm_wfi();
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_HEROLTE */
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index e4c15f2..c069f45 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -753,9 +753,18 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	/* (0935) PEHaltRestart() returns on the S7 and a core spinning here kept the phone hot: a real power off or restart */
++	extern void herolte_power_down(int restart);
++	herolte_power_down(reboot);
++	for (;;) {
++		__builtin_arm_wfi();
++	}
++#else
+ 	while (1) {
+ 		;
+ 	}
++#endif
+ }
+ 
+ __attribute__((noreturn))
