@@ -1,0 +1,41 @@
+name: herodrm-ios
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [herolte]
+    paths:
+      - "gpu/mesa/herodrm.c"
+      - ".github/workflows/herodrm-ios.yml"
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned headers
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse --branch mesa-25.0.7 \
+            https://gitlab.freedesktop.org/mesa/mesa.git "$RUNNER_TEMP/mesa"
+          git -C "$RUNNER_TEMP/mesa" sparse-checkout set include
+          git clone -q --depth 1 --branch libdrm-2.4.124 \
+            https://gitlab.freedesktop.org/mesa/drm.git "$RUNNER_TEMP/libdrm"
+      - name: Build libdrm.2.dylib
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -isysroot "$SDK" -O2 -Wall -fvisibility=hidden -dynamiclib \
+            -install_name @rpath/libdrm.2.dylib \
+            -I "$RUNNER_TEMP/libdrm" -I "$RUNNER_TEMP/libdrm/include/drm" \
+            -I "$RUNNER_TEMP/mesa/include" \
+            -o out/libdrm.2.dylib gpu/mesa/herodrm.c \
+            -framework IOKit -framework CoreFoundation
+          codesign -s - -f out/libdrm.2.dylib
+          shasum -a 256 out/libdrm.2.dylib | tee out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herodrm-ios
+          path: out/
