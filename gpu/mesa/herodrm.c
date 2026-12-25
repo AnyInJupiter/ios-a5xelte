@@ -69,6 +69,49 @@ static struct { int fd; uint32_t handle; } primes[MAX_PRIME];  /* imported surfa
 static int debug = -1;
 static uint64_t submits, faults;
 
+/* Opt-in timing for a short profiling boot. The counters are atomic because
+ * the async submit worker and Mesa's ioctl thread update them concurrently. */
+static int timing = -1;
+static struct {
+   volatile uint64_t lock_wait_calls, lock_wait_ns, lock_wait_max_ns;
+   volatile uint64_t lock_hold_calls, lock_hold_ns, lock_hold_max_ns;
+   volatile uint64_t wait_bo_calls, wait_bo_ns, wait_bo_max_ns;
+   volatile uint64_t submit_calls, submit_call_ns, submit_call_max_ns;
+   volatile uint64_t submit_outside_ns, submit_outside_max_ns;
+} timing_stats;
+
+static bool
+timing_enabled(void)
+{
+   int value = __atomic_load_n(&timing, __ATOMIC_RELAXED);
+   if (value < 0) {
+      const char *e = getenv("HERODRM_TIMING");
+      int wanted = e && *e == '1';
+      int expected = -1;
+      __atomic_compare_exchange_n(&timing, &expected, wanted, false,
+                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+      value = __atomic_load_n(&timing, __ATOMIC_RELAXED);
+   }
+   return value != 0;
+}
+
+static void
+timing_add(volatile uint64_t *calls, volatile uint64_t *total,
+           volatile uint64_t *maximum, uint64_t ns)
+{
+   __atomic_add_fetch(calls, 1, __ATOMIC_RELAXED);
+   __atomic_add_fetch(total, ns, __ATOMIC_RELAXED);
+   uint64_t old = __atomic_load_n(maximum, __ATOMIC_RELAXED);
+   while (old < ns && !__atomic_compare_exchange_n(maximum, &old, ns, true,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+static uint64_t
+timing_take(volatile uint64_t *value)
+{
+   return __atomic_exchange_n(value, 0, __ATOMIC_RELAXED);
+}
+
 /* Where the time goes, logged every 5 s while the GPU is used: submits (GPU
  * time as the kernel measured it, and the whole call) and BO creation (the
  * kernel zeroes, cleans and maps every new buffer). */
@@ -111,6 +154,29 @@ stats_tick(uint64_t t)
    }
    if (used)
       herodrm_log("kernel calls %.1f s:%s", wall / 1e9, by);
+   if (timing_enabled()) {
+      uint64_t lc = timing_take(&timing_stats.lock_wait_calls);
+      uint64_t lw = timing_take(&timing_stats.lock_wait_ns);
+      uint64_t lwm = timing_take(&timing_stats.lock_wait_max_ns);
+      uint64_t hc = timing_take(&timing_stats.lock_hold_calls);
+      uint64_t hh = timing_take(&timing_stats.lock_hold_ns);
+      uint64_t hhm = timing_take(&timing_stats.lock_hold_max_ns);
+      uint64_t wc = timing_take(&timing_stats.wait_bo_calls);
+      uint64_t wh = timing_take(&timing_stats.wait_bo_ns);
+      uint64_t whm = timing_take(&timing_stats.wait_bo_max_ns);
+      uint64_t sc = timing_take(&timing_stats.submit_calls);
+      uint64_t st = timing_take(&timing_stats.submit_call_ns);
+      uint64_t stm = timing_take(&timing_stats.submit_call_max_ns);
+      uint64_t so = timing_take(&timing_stats.submit_outside_ns);
+      uint64_t som = timing_take(&timing_stats.submit_outside_max_ns);
+      herodrm_log("timing %.1f s: drmIoctl lock wait %llu/%.1fms max %.1fms; hold %llu/%.1fms max %.1fms; "
+                  "WAIT_BO %llu/%.1fms max %.1fms; submit call %llu/%.1fms max %.1fms; "
+                  "submit call minus kernel-reported time %.1fms max %.1fms",
+                  wall / 1e9, (unsigned long long)lc, lw / 1e6, lwm / 1e6,
+                  (unsigned long long)hc, hh / 1e6, hhm / 1e6,
+                  (unsigned long long)wc, wh / 1e6, whm / 1e6,
+                  (unsigned long long)sc, st / 1e6, stm / 1e6, so / 1e6, som / 1e6);
+   }
    memset(&st, 0, sizeof(st));
    st.start_ns = t;
 }
@@ -121,9 +187,21 @@ call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nou
    uint32_t n = nout;
    uint64_t t0 = now_ns();
    kern_return_t kr = IOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, &n, NULL, NULL);
+   uint64_t elapsed = now_ns() - t0;
    if (sel < 8) {
       st.sel_calls[sel]++;
-      st.sel_ns[sel] += now_ns() - t0;
+      st.sel_ns[sel] += elapsed;
+   }
+   if (sel == SEL_SUBMIT && timing_enabled()) {
+      timing_add(&timing_stats.submit_calls, &timing_stats.submit_call_ns,
+                 &timing_stats.submit_call_max_ns, elapsed);
+      uint64_t kernel_hold = out && n > 1 ? out[1] * 1000 : 0;
+      uint64_t outside = elapsed > kernel_hold ? elapsed - kernel_hold : 0;
+      __atomic_add_fetch(&timing_stats.submit_outside_ns, outside, __ATOMIC_RELAXED);
+      uint64_t old = __atomic_load_n(&timing_stats.submit_outside_max_ns, __ATOMIC_RELAXED);
+      while (old < outside && !__atomic_compare_exchange_n(&timing_stats.submit_outside_max_ns,
+                                                            &old, outside, true,
+                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
    }
    return kr;
 }
@@ -537,9 +615,19 @@ drmIoctl(int fd, unsigned long request, void *arg)
 {
    (void)fd;
    int r = 0;
+   bool measure = timing_enabled();
+   uint64_t lock_start = measure ? now_ns() : 0;
    pthread_mutex_lock(&lock);
+   uint64_t lock_acquired = measure ? now_ns() : 0;
    if (connect_gpu()) {
+      uint64_t lock_released = measure ? now_ns() : 0;
       pthread_mutex_unlock(&lock);
+      if (measure) {
+         timing_add(&timing_stats.lock_wait_calls, &timing_stats.lock_wait_ns,
+                    &timing_stats.lock_wait_max_ns, lock_acquired - lock_start);
+         timing_add(&timing_stats.lock_hold_calls, &timing_stats.lock_hold_ns,
+                    &timing_stats.lock_hold_max_ns, lock_released - lock_acquired);
+      }
       return fail(ENODEV);
    }
    switch (request) {
@@ -591,11 +679,17 @@ drmIoctl(int fd, unsigned long request, void *arg)
    }
    case DRM_IOCTL_PANFROST_WAIT_BO:
       /* Only the jobs that named this BO: an idle one can be reused at once from Mesa's cache. */
+      {
+      uint64_t wait_start = measure ? now_ns() : 0;
       if (((struct drm_panfrost_wait_bo *)arg)->timeout_ns == 0 &&
           bo_busy(((struct drm_panfrost_wait_bo *)arg)->handle))
          r = fail(ETIMEDOUT);
       else
          bo_wait(((struct drm_panfrost_wait_bo *)arg)->handle);
+      if (measure)
+         timing_add(&timing_stats.wait_bo_calls, &timing_stats.wait_bo_ns,
+                    &timing_stats.wait_bo_max_ns, now_ns() - wait_start);
+      }
       break;
    case DRM_IOCTL_PANFROST_MADVISE:
       ((struct drm_panfrost_madvise *)arg)->retained = 1;
@@ -608,7 +702,14 @@ drmIoctl(int fd, unsigned long request, void *arg)
       r = fail(EINVAL);
       break;
    }
+   uint64_t lock_released = measure ? now_ns() : 0;
    pthread_mutex_unlock(&lock);
+   if (measure) {
+      timing_add(&timing_stats.lock_wait_calls, &timing_stats.lock_wait_ns,
+                 &timing_stats.lock_wait_max_ns, lock_acquired - lock_start);
+      timing_add(&timing_stats.lock_hold_calls, &timing_stats.lock_hold_ns,
+                 &timing_stats.lock_hold_max_ns, lock_released - lock_acquired);
+   }
    return r;
 }
 
