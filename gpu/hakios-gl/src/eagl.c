@@ -532,14 +532,16 @@ static void
 summary(struct eagl *e)
 {
 	unsigned frames = e->frames ? e->frames : 1;
+	uint64_t accounted_us = e->flush_us + e->wait_us + e->readback_us + e->attach_us;
+	uint64_t residual_us = e->frame_us > accounted_us ? e->frame_us - accounted_us : 0;
 
-	say("hakios-gl: after %u frames: %llu calls, %llu draws and %llu triangles a frame on average; the most in one: "
-	    "%u calls, %u triangles; %llu us a frame, of which %llu handing the commands on, %llu waiting for the picture "
-	    "to be drawn and %llu copying it out, and before each %llu making textures of IOSurfaces; %u IOSurfaces were "
-	    "the textures' memory, %u had to be copied; %u shaders, %u programs; biggest texture %u x %u; %u errors\n",
-	    e->frames, e->all_calls / frames, e->all_draws / frames, e->all_triangles / frames, e->most_calls,
-	    e->most_triangles, e->frame_us / frames, e->flush_us / frames, e->wait_us / frames, e->readback_us / frames,
-	    e->attach_us / frames, e->shared, e->refused, e->shaders, e->programs, widest_texture, tallest_texture, e->errors);
+	/* Keep this line short enough for the kernel log pipe. Residual is wall time
+	 * not covered by the explicit flush, wait, post-wait, and IOSurface attach timers. */
+	say("hakios-gl: %u frames avg us: total %llu residual %llu flush %llu wait %llu post-wait %llu attach %llu; "
+	    "calls %llu draws %llu triangles %llu; shared %u copied %u shaders %u programs %u errors %u\n",
+	    e->frames, e->frame_us / frames, residual_us / frames, e->flush_us / frames, e->wait_us / frames,
+	    e->readback_us / frames, e->attach_us / frames, e->all_calls / frames, e->all_draws / frames,
+	    e->all_triangles / frames, e->shared, e->refused, e->shaders, e->programs, e->errors);
 	for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]) && formats[i].count; i++) {
 		say("hakios-gl:   textures: %s %#x/%#x/%#x: %u times, up to %u x %u\n", formats[i].how, formats[i].internal,
 		    formats[i].format, formats[i].type, formats[i].count, formats[i].widest, formats[i].tallest);

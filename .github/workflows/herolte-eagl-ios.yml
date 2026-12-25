@@ -1,0 +1,46 @@
+name: herolte-eagl-ios
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [herolte]
+    paths:
+      - "gpu/hakios-gl/src/eagl.c"
+      - ".github/workflows/herolte-eagl-ios.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Mesa headers and the last successful Mesa artifact
+        run: |
+          set -euo pipefail
+          mesa_run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow mesa-ios.yml \
+            --branch herolte --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          test -n "$mesa_run" && test "$mesa_run" != null
+          gh run download "$mesa_run" --repo "$GITHUB_REPOSITORY" --name mesa-ios \
+            --dir "$RUNNER_TEMP/mesa-artifact"
+          git clone -q --depth 1 --filter=blob:none --sparse --branch mesa-25.0.7 \
+            https://gitlab.freedesktop.org/mesa/mesa.git "$RUNNER_TEMP/mesa"
+          git -C "$RUNNER_TEMP/mesa" sparse-checkout set include src/mapi/glapi/registry
+      - name: Build EAGL bridge
+        run: |
+          set -euo pipefail
+          MESA_INC="$RUNNER_TEMP/mesa/include" \
+            bash gpu/eagl/build-eagl.sh "$RUNNER_TEMP/mesa-artifact"
+          mkdir -p out
+          cp "$RUNNER_TEMP/mesa-artifact/lib/libhakiosgl.dylib" out/
+          shasum -a 256 out/libhakiosgl.dylib | tee out/SHA256SUMS
+          otool -L out/libhakiosgl.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herolte-eagl-ios
+          path: out/
